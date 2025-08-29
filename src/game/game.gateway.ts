@@ -1,19 +1,241 @@
 import {
   WebSocketGateway,
+  WebSocketServer,
   SubscribeMessage,
-  ConnectedSocket,
-  MessageBody,
+  OnGatewayInit,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
 } from '@nestjs/websockets';
-import { Socket } from 'socket.io';
+import { Server, Socket } from 'socket.io';
 import { GameService } from './game.service.js';
+import type { RpsChoice } from '../types.js';
 
-@WebSocketGateway({ cors: true })
-export class GameGateway {
-  constructor(private readonly gameService: GameService) {}
+@WebSocketGateway({ cors: { origin: '*' }, namespace: '/' })
+export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
+  @WebSocketServer() server: Server;
+  constructor(private readonly gs: GameService) {}
 
-  @SubscribeMessage('ping')
-  handlePing(@ConnectedSocket() client: Socket, @MessageBody() message: string) {
-    console.log('Ping received:', message);
-    client.emit('pong', 'pong');
+  afterInit() {
+    console.log('🚀 WebSocket ready at ws://localhost:4000');
   }
+
+  handleConnection(client: Socket) {
+    console.log('✅ Client connected:', client.id);
+  }
+
+  handleDisconnect(client: Socket) {
+    console.log('❌ Client disconnected:', client.id);
+    this.gs.leaveRoom(client.id);
+    this.syncRoomFor(client.id);
+  }
+
+  // ==== Auth & Lobby ====
+  @SubscribeMessage('set_nickname')
+  setNickname(client: Socket, { nickname }: { nickname: string }) {
+    console.log(`[Auth] ${client.id} -> nickname="${nickname}"`);
+    this.gs.setNickname(client.id, nickname);
+    client.emit('nickname_ack', { ok: true, nickname });
+  }
+
+  @SubscribeMessage('create_room')
+  createRoom(client: Socket) {
+    const roomId = this.gs.createRoom(client.id);
+    console.log(`[Room] ${client.id} created room ${roomId}`);
+    client.join(roomId);
+    client.emit('room_joined', { roomId });
+    this.sync(roomId);
+  }
+
+  @SubscribeMessage('join_room')
+  joinRoom(client: Socket, { roomId }: { roomId: string }) {
+    const ok = this.gs.joinRoom(client.id, roomId);
+    console.log(`[Room] ${client.id} join ${roomId} -> ${ok}`);
+    if (!ok) return client.emit('error_msg', { message: 'Cannot join room' });
+    client.join(roomId);
+    client.emit('room_joined', { roomId });
+    this.sync(roomId);
+  }
+
+  @SubscribeMessage('ready')
+  ready(client: Socket, { ready }: { ready: boolean }) {
+    this.gs.setReady(client.id, ready);
+    const room = this.gs.getRoomByPlayer(client.id);
+    if (!room) return;
+    console.log(`[Ready] ${client.id} => ${ready} in room ${room.id}`);
+    this.sync(room.id);
+  }
+
+  // ==== Game ====
+  @SubscribeMessage('get_state')
+  getState(client: Socket) {
+    this.syncRoomFor(client.id);
+  }
+
+  @SubscribeMessage('move')
+  move(client: Socket, payload: { from: {r:number,c:number}, to:{r:number,c:number} }) {
+    console.log('[Move] from', payload.from, 'to', payload.to, 'by', client.id);
+    const res = this.gs.move(client.id, payload.from, payload.to);
+    if (!res.ok) client.emit('error_msg', { message: res.reason });
+    this.syncRoomFor(client.id);
+  }
+
+  @SubscribeMessage('rps_choice')
+  rpsChoice(client: Socket, { choice }: { choice: RpsChoice }) {
+    console.log('[RPS] choice', choice, 'by', client.id);
+    this.gs.submitRps(client.id, choice);
+    this.syncRoomFor(client.id);
+  }
+
+  @SubscribeMessage('place_piece')
+  placePiece(
+    client: Socket,
+    { r, c, type }: { r: number; c: number; type: 'flag' | 'hole' }
+  ) {
+    const room = this.gs.getRoomByPlayer(client.id);
+    if (!room) return;
+
+    // Validate row/col within board bounds
+    if (r < 0 || r >= room.board.length || c < 0 || c >= room.board[0].length) {
+      client.emit('error_msg', { message: 'Invalid cell position.' });
+      return;
+    }
+
+    const cell = room.board[r][c];
+
+    // Only allow placement if the cell is empty
+    if (!cell.pieceId) {
+      const pieceId = `${client.id}-${type}-${Date.now()}`;
+
+      room.pieces[pieceId] = {
+        id: pieceId,
+        owner: client.id,
+        type,
+        revealedTo: new Set([client.id]) //owner sees it by default
+      };
+      
+      cell.pieceId = pieceId;
+
+      console.log(`[Place] ${client.id} placed ${type} at (${r},${c})`);
+    } else {
+      client.emit('error_msg', {message: 'Cell already occupied' });
+    }
+
+    this.sync(room.id);
+  }
+
+  @SubscribeMessage('randomize')
+  randomize(client: Socket) {
+    const room = this.gs.getRoomByPlayer(client.id);
+    if (!room) return;
+
+    // Ensure flag and hole are placed first
+    const placedPieces = Object.values(room.pieces).filter(p => p.owner === client.id);
+    const hasFlag = placedPieces.some(p => p.type === 'flag');
+    const hasHole = placedPieces.some(p => p.type === 'hole');
+
+    if (!hasFlag || !hasHole) {
+      client.emit('error_msg', { message: 'Place your flag and hole first!' });
+      return;
+    }
+
+    // Remove any old random RPS pieces for this player if re-randomizing
+    for (const pieceId of Object.keys(room.pieces)) {
+      if (room.pieces[pieceId].owner === client.id && ['rock', 'paper', 'scissors'].includes(room.pieces[pieceId].type)) {
+        delete room.pieces[pieceId];
+        for (const row of room.board) {
+          for (const cell of row) {
+            if (cell.pieceId === pieceId) cell.pieceId = undefined;
+          }
+        }
+      }
+    }
+
+  // Randomize rock, paper, scissors pieces for this player
+  this.randomizePiecesForPlayer(room, client.id);
+
+  console.log(`[Randomize] ${client.id} randomized their pieces`);
+  this.sync(room.id);
+}
+
+private randomizePiecesForPlayer(room: any, playerId: string) {
+  const types = [
+    'rock','rock','rock','rock',
+    'paper','paper','paper','paper',
+    'scissors','scissors','scissors','scissors'
+  ];
+
+  // Only look at empty cells for that player's side (first 2 rows for P1, last 2 for P2)
+  const playerIndex = room.players.indexOf(playerId);
+  const startRow = playerIndex === 0 ? 0 : 4;
+  const rows = room.board.slice(startRow, startRow + 2);
+  const emptyCells = rows.flat().filter(cell => !cell.pieceId);
+
+  types.forEach(type => {
+    const randomIdx = Math.floor(Math.random() * emptyCells.length);
+    const cell = emptyCells.splice(randomIdx, 1)[0];
+
+    const pieceId = `${playerId}-${type}-${Date.now()}-${Math.random()}`;
+    room.pieces[pieceId] = {
+      id: pieceId,
+      owner: playerId,
+      type,
+      revealedTo: new Set([playerId])
+    };
+
+    cell.pieceId = pieceId;
+  });
+}
+
+  @SubscribeMessage('player_ready')
+  playerReady(client: Socket) {
+    const room = this.gs.getRoomByPlayer(client.id);
+    if (!room) return;
+
+    if (!room.ready) room.ready = {};
+    room.ready[client.id] = true;
+    console.log(`[Ready] ${client.id} is ready`);
+
+    // Start game when both players ready
+    const allReady = room.players.every(pid => room.ready[pid]);
+    if (allReady) {
+      room.turn = room.players[Math.floor(Math.random() * room.players.length)];
+      console.log(`[Game Start] Random turn: ${room.turn}`);
+    }
+
+    this.sync(room.id);
+  }
+
+  // ==== Sync helpers ====
+  private sync(roomId: string) {
+    const room = this.gs.rooms[roomId];
+    if (!room) return;
+    for (const pid of room.players) {
+      const state = this.gs.perspectiveState(room, pid);
+      this.server.to(pid).emit('state', state);
+    }
+  }
+
+  private syncRoomFor(playerId: string) {
+    const room = this.gs.getRoomByPlayer(playerId);
+    if (!room) return;
+    this.sync(room.id);
+  }
+
+  private randomizePieces(room: any) {
+  const types = ['rock','rock','rock','rock','paper','paper','paper','paper','scissors','scissors','scissors','scissors'];
+
+  room.players.forEach((playerId: string, idx: number) => {
+    const startRow = idx === 0 ? 0 : 5; // top 2 rows for P1, bottom 2 rows for P2
+    const rows = room.board.slice(startRow, startRow + 2);
+    const emptyCells = rows.flat().filter((cell) => !cell.type);
+
+    types.forEach((type) => {
+      const randomIdx = Math.floor(Math.random() * emptyCells.length);
+      const cell = emptyCells.splice(randomIdx, 1)[0];
+      cell.type = type;
+      cell.owner = playerId;
+      cell.revealed = false;
+    });
+  });
+}
 }
