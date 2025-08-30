@@ -49,9 +49,16 @@ export class GameService {
 joinRoom(player: PlayerId, roomId: string): boolean {
   this.players[player] ??= { nickname: 'Guest' }; // ensure player exists
   const room = this.rooms[roomId];
-  if (!room) return false;
-  if (room.players.includes(player)) return true; // already in room
-  if (room.players.length >= 2) return false; // full
+  console.log(this.rooms, room, roomId)
+  if (!room) {
+    return false;
+  }
+  if (room.players.includes(player)) {
+    return true; // already in room
+  }
+  if (room.players.length >= 2) {
+    return false; // full
+  }
   room.players.push(player);
   room.ready[player] = false;
   this.players[player].roomId = roomId;

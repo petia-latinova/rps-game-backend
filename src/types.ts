@@ -39,10 +39,12 @@ export interface GameState {
   id: string;              // roomId
   size: BoardSize;         // {rows:6, cols:7}
   board: Cell[][];         // cells
-  pieces: Record<string, Piece>; // pieceId -> Piece
+  pieces: Record<string, Piece>; // pieceId - Piece
   players: PlayerId[];     // [p1, p2]
   turn: PlayerId | null;   // whose turn
   ready: Record<PlayerId, boolean>;
   winner?: PlayerId;
   rps?: RpsPending;        // present during same-type battle
+  placementOrder?: ('flag' | 'hole')[];
+  placedCount?: number;
 }

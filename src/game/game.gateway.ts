@@ -87,10 +87,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   }
 
   @SubscribeMessage('place_piece')
-  placePiece(
-    client: Socket,
-    { r, c, type }: { r: number; c: number; type: 'flag' | 'hole' }
-  ) {
+  placePiece(client: Socket, { r, c }: { r: number; c: number }) {
     const room = this.gs.getRoomByPlayer(client.id);
     if (!room) return;
 
@@ -103,25 +100,46 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     const cell = room.board[r][c];
 
     // Only allow placement if the cell is empty
-    if (!cell.pieceId) {
-      const pieceId = `${client.id}-${type}-${Date.now()}`;
-
-      room.pieces[pieceId] = {
-        id: pieceId,
-        owner: client.id,
-        type,
-        revealedTo: new Set([client.id]) //owner sees it by default
-      };
-      
-      cell.pieceId = pieceId;
-
-      console.log(`[Place] ${client.id} placed ${type} at (${r},${c})`);
-    } else {
-      client.emit('error_msg', {message: 'Cell already occupied' });
+    if (cell.pieceId) {
+      client.emit('error_msg', { message: 'Cell already occupied' });
+      return;
     }
 
+    // Initialize placement tracking if not present
+    if (!room.placementOrder) {
+      room.placementOrder = ['flag', 'hole'];
+    }
+    if (room.placedCount === undefined) {
+      room.placedCount = 0;
+    }
+
+    // Determine which piece to place
+    let type: 'flag' | 'hole' | 'rock' | 'paper' | 'scissors';
+    if (room.placedCount < 2) {
+      type = room.placementOrder[room.placedCount] as 'flag' | 'hole';
+    } else {
+      // After flag & hole, randomize remaining pieces
+      const remaining = ['rock','rock','rock','rock','paper','paper','paper','paper','scissors','scissors','scissors','scissors'];
+      const idx = Math.floor(Math.random() * remaining.length);
+      type = remaining.splice(idx, 1)[0] as 'rock' | 'paper' | 'scissors';
+    }
+
+    const pieceId = `${client.id}-${type}-${Date.now()}`;
+
+    room.pieces[pieceId] = {
+      id: pieceId,
+      owner: client.id,
+      type,
+      revealedTo: new Set([client.id]), // owner sees it
+    };
+
+    cell.pieceId = pieceId;
+    room.placedCount += 1;
+
+    console.log(`[Place] ${client.id} placed ${type} at (${r},${c})`);
+
     this.sync(room.id);
-  }
+}
 
   @SubscribeMessage('randomize')
   randomize(client: Socket) {
@@ -208,10 +226,27 @@ private randomizePiecesForPlayer(room: any, playerId: string) {
   // ==== Sync helpers ====
   private sync(roomId: string) {
     const room = this.gs.rooms[roomId];
-    if (!room) return;
+    if (!room) {
+      return;
+    }
     for (const pid of room.players) {
       const state = this.gs.perspectiveState(room, pid);
-      this.server.to(pid).emit('state', state);
+
+      // Add how many pieces this player has placed
+      const myPiecesPlaced = Object.values(room.pieces).filter(p => p.owner === pid).length;
+
+      // Convert Set to Array for JSON serialization
+      const piecesForFrontend = Object.fromEntries(
+        Object.entries(room.pieces).map(([id, piece]) => [
+          id,
+          { ...piece, revealedTo: Array.from(piece.revealedTo) } 
+        ])
+      );
+
+      this.server.to(pid).emit('state', {
+        ...state,
+        pieces: piecesForFrontend ,
+        myPiecesPlaced });
     }
   }
 
