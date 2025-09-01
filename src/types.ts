@@ -1,4 +1,4 @@
-export type PieceType = 'rock' | 'paper' | 'scissors' | 'flag' | 'hole';
+export type PieceType = 'rock' | 'paper' | 'scissors' | 'flag' | 'hole' | 'person';
 export type PlayerId = string; // socket.id
 
 export interface Piece {
@@ -24,6 +24,7 @@ export interface PlayerInfo {
   nickname: string;
   roomId?: string;
   ready: boolean;
+  color: 'red' | 'blue';
 }
 
 export type RpsChoice = 'rock' | 'paper' | 'scissors';
@@ -47,4 +48,11 @@ export interface GameState {
   rps?: RpsPending;        // present during same-type battle
   placementOrder?: ('flag' | 'hole')[];
   placedCount?: number;
+  playerColors?: Record<PlayerId, 'red' | 'blue'>;
+  placementData?: {
+    [playerId: string]: {
+      order: ('flag' | 'hole')[];
+      placedCount: number;
+    };
+  };
 }

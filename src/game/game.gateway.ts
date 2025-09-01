@@ -8,7 +8,7 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { GameService } from './game.service.js';
-import type { RpsChoice } from '../types.js';
+import type { RpsChoice, Piece } from '../types.js';
 
 @WebSocketGateway({ cors: { origin: '*' }, namespace: '/' })
 export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
@@ -42,6 +42,13 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     const roomId = this.gs.createRoom(client.id);
     console.log(`[Room] ${client.id} created room ${roomId}`);
     client.join(roomId);
+    const room = this.gs.rooms[roomId];
+    if (room) {
+      // Initialize placeholders for Player 1 (creator)
+      this.initPlaceholderPiecesForPlayer(room, client.id, 0);
+      // Initialize placeholders for the second player's side too (empty owner)
+      this.initPlaceholderPiecesForPlayer(room, 'P2_PLACEHOLDER', 4);
+    }
     client.emit('room_joined', { roomId });
     this.sync(roomId);
   }
@@ -50,9 +57,19 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   joinRoom(client: Socket, { roomId }: { roomId: string }) {
     const ok = this.gs.joinRoom(client.id, roomId);
     console.log(`[Room] ${client.id} join ${roomId} -> ${ok}`);
-    if (!ok) return client.emit('error_msg', { message: 'Cannot join room' });
+    if (!ok) {
+      return client.emit('error_msg', { message: 'Cannot join room' });
+    }
     client.join(roomId);
     client.emit('room_joined', { roomId });
+    const room = this.gs.rooms[roomId];
+
+    // If this is now a 2-player room, initialize placeholders
+      //const p1 = room.players[0];
+      const p2 = room.players[1];
+      //this.initPlaceholderPiecesForPlayer(room, p1, 0); // top 2 rows
+      this.initPlaceholderPiecesForPlayer(room, p2, 4); // bottom 2 rows
+
     this.sync(roomId);
   }
 
@@ -60,7 +77,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   ready(client: Socket, { ready }: { ready: boolean }) {
     this.gs.setReady(client.id, ready);
     const room = this.gs.getRoomByPlayer(client.id);
-    if (!room) return;
+    if (!room) { 
+      return;
+    }
     console.log(`[Ready] ${client.id} => ${ready} in room ${room.id}`);
     this.sync(room.id);
   }
@@ -75,7 +94,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   move(client: Socket, payload: { from: {r:number,c:number}, to:{r:number,c:number} }) {
     console.log('[Move] from', payload.from, 'to', payload.to, 'by', client.id);
     const res = this.gs.move(client.id, payload.from, payload.to);
-    if (!res.ok) client.emit('error_msg', { message: res.reason });
+    if (!res.ok) {
+      client.emit('error_msg', { message: res.reason });
+    }
     this.syncRoomFor(client.id);
   }
 
@@ -89,7 +110,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   @SubscribeMessage('place_piece')
   placePiece(client: Socket, { r, c }: { r: number; c: number }) {
     const room = this.gs.getRoomByPlayer(client.id);
-    if (!room) return;
+    if (!room) { 
+      return;
+    }
 
     // Validate row/col within board bounds
     if (r < 0 || r >= room.board.length || c < 0 || c >= room.board[0].length) {
@@ -100,28 +123,31 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     const cell = room.board[r][c];
 
     // Only allow placement if the cell is empty
-    if (cell.pieceId) {
+    if (cell.pieceId && room.pieces[cell.pieceId].type !== 'person') {
       client.emit('error_msg', { message: 'Cell already occupied' });
       return;
     }
 
-    // Initialize placement tracking if not present
-    if (!room.placementOrder) {
-      room.placementOrder = ['flag', 'hole'];
+    // Track placement per player
+    if (!room.placementData) {
+      room.placementData = {};
     }
-    if (room.placedCount === undefined) {
-      room.placedCount = 0;
+    if (!room.placementData[client.id]) {
+      room.placementData[client.id] = {
+        order: ['flag', 'hole'],
+        placedCount: 0,
+      }
     }
 
+    const placement = room.placementData[client.id];
+
     // Determine which piece to place
+    console.log(room)
     let type: 'flag' | 'hole' | 'rock' | 'paper' | 'scissors';
-    if (room.placedCount < 2) {
-      type = room.placementOrder[room.placedCount] as 'flag' | 'hole';
+    if (placement.placedCount < 2) {
+      type = placement.order[placement.placedCount];
     } else {
-      // After flag & hole, randomize remaining pieces
-      const remaining = ['rock','rock','rock','rock','paper','paper','paper','paper','scissors','scissors','scissors','scissors'];
-      const idx = Math.floor(Math.random() * remaining.length);
-      type = remaining.splice(idx, 1)[0] as 'rock' | 'paper' | 'scissors';
+      return;
     }
 
     const pieceId = `${client.id}-${type}-${Date.now()}`;
@@ -134,8 +160,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
     };
 
     cell.pieceId = pieceId;
-    room.placedCount += 1;
-
+    room.placementData[client.id].placedCount = (room.placementData[client.id].placedCount ?? 0) + 1;
     console.log(`[Place] ${client.id} placed ${type} at (${r},${c})`);
 
     this.sync(room.id);
@@ -144,7 +169,9 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
   @SubscribeMessage('randomize')
   randomize(client: Socket) {
     const room = this.gs.getRoomByPlayer(client.id);
-    if (!room) return;
+    if (!room) {
+      return;
+    }
 
     // Ensure flag and hole are placed first
     const placedPieces = Object.values(room.pieces).filter(p => p.owner === client.id);
@@ -158,11 +185,13 @@ export class GameGateway implements OnGatewayInit, OnGatewayConnection, OnGatewa
 
     // Remove any old random RPS pieces for this player if re-randomizing
     for (const pieceId of Object.keys(room.pieces)) {
-      if (room.pieces[pieceId].owner === client.id && ['rock', 'paper', 'scissors'].includes(room.pieces[pieceId].type)) {
+      if (room.pieces[pieceId].owner === client.id && ['rock', 'paper', 'scissors', 'person'].includes(room.pieces[pieceId].type)) {
         delete room.pieces[pieceId];
         for (const row of room.board) {
           for (const cell of row) {
-            if (cell.pieceId === pieceId) cell.pieceId = undefined;
+            if (cell.pieceId === pieceId) {
+              cell.pieceId = undefined;
+            }
           }
         }
       }
@@ -207,9 +236,13 @@ private randomizePiecesForPlayer(room: any, playerId: string) {
   @SubscribeMessage('player_ready')
   playerReady(client: Socket) {
     const room = this.gs.getRoomByPlayer(client.id);
-    if (!room) return;
+    if (!room) {
+      return;
+    }
 
-    if (!room.ready) room.ready = {};
+    if (!room.ready) {
+      room.ready = {};
+    }
     room.ready[client.id] = true;
     console.log(`[Ready] ${client.id} is ready`);
 
@@ -232,45 +265,88 @@ private randomizePiecesForPlayer(room: any, playerId: string) {
     for (const pid of room.players) {
       const state = this.gs.perspectiveState(room, pid);
 
-      // Add how many pieces this player has placed
-      const myPiecesPlaced = Object.values(room.pieces).filter(p => p.owner === pid).length;
+       // Pieces belonging to this player
+      const myPieces = Object.values(room.pieces).filter(p => p.owner === pid);
 
-      // Convert Set to Array for JSON serialization
+      // Flags for placement phase
+      const myFlagPlaced = myPieces.some(p => p.type === 'flag');
+      const myHolePlaced = myPieces.some(p => p.type === 'hole');
+      const myPiecesPlaced = myPieces.length;
+
       const piecesForFrontend = Object.fromEntries(
         Object.entries(room.pieces).map(([id, piece]) => [
           id,
-          { ...piece, revealedTo: Array.from(piece.revealedTo) } 
+          {
+            ...piece,
+            type: piece.revealedTo.has(pid) ? piece.type : 'person',
+            revealedTo: Array.from(piece.revealedTo),
+          },
         ])
       );
 
       this.server.to(pid).emit('state', {
         ...state,
         pieces: piecesForFrontend ,
-        myPiecesPlaced });
+        myPiecesPlaced,
+        myFlagPlaced,
+        myHolePlaced
+       });
     }
   }
 
   private syncRoomFor(playerId: string) {
     const room = this.gs.getRoomByPlayer(playerId);
-    if (!room) return;
+    if (!room) {
+      return;
+    }
     this.sync(room.id);
   }
 
   private randomizePieces(room: any) {
-  const types = ['rock','rock','rock','rock','paper','paper','paper','paper','scissors','scissors','scissors','scissors'];
+    const types = ['rock','rock','rock','rock','paper','paper','paper','paper','scissors','scissors','scissors','scissors'];
 
-  room.players.forEach((playerId: string, idx: number) => {
-    const startRow = idx === 0 ? 0 : 5; // top 2 rows for P1, bottom 2 rows for P2
-    const rows = room.board.slice(startRow, startRow + 2);
-    const emptyCells = rows.flat().filter((cell) => !cell.type);
+    room.players.forEach((playerId: string, idx: number) => {
+      const startRow = idx === 0 ? 0 : 5; // top 2 rows for P1, bottom 2 rows for P2
+      const rows = room.board.slice(startRow, startRow + 2);
+      const emptyCells = rows.flat().filter((cell) => !cell.type);
 
-    types.forEach((type) => {
-      const randomIdx = Math.floor(Math.random() * emptyCells.length);
-      const cell = emptyCells.splice(randomIdx, 1)[0];
-      cell.type = type;
-      cell.owner = playerId;
-      cell.revealed = false;
+      types.forEach((type) => {
+        const randomIdx = Math.floor(Math.random() * emptyCells.length);
+        const cell = emptyCells.splice(randomIdx, 1)[0];
+        cell.type = type;
+        cell.owner = playerId;
+        cell.revealed = false;
+      });
     });
-  });
-}
+  }
+
+  private initPlaceholderPiecesForPlayer(room: any, playerId: string, startRow: number) {
+    const existing = Object.values(room.pieces as Record<string, Piece>).filter(
+      (p) => p.owner === playerId && p.type === 'person'
+    );
+    if (existing.length >= 14) { // already initialized
+      return;
+    }
+
+    const board = room.board;
+    let placed = 0;
+
+    for (let r = startRow; r < startRow + 2; r++) {
+      for (let c = 0; c < 7; c++) {
+        if (placed >= 14) { 
+          return;
+        }
+        const pieceId = `${playerId}-placeholder-${placed}`;
+        board[r][c].pieceId = pieceId;
+        room.pieces[pieceId] = {
+          id: pieceId,
+          owner: playerId,
+          type: 'person',
+          revealedTo: new Set([playerId])
+        };
+        placed++;
+      }
+    }
+  }
+
 }

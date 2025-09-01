@@ -17,10 +17,14 @@ function inBounds(r: number, c: number) {
 }
 
 function beats(a: RpsChoice, b: RpsChoice): number {
-  if (a === b) return 0;
+  if (a === b) {
+    return 0;
+  }
   if ((a === 'rock' && b === 'scissors') ||
       (a === 'scissors' && b === 'paper') ||
-      (a === 'paper' && b === 'rock')) return 1;
+      (a === 'paper' && b === 'rock')) {
+        return 1;
+      }
   return -1;
 }
 
@@ -40,6 +44,7 @@ export class GameService {
     players: [owner],
     turn: null,
     ready: { [owner]: false },
+    playerColors: { [owner]: 'red' },
   };
   this.rooms[id] = state;
   this.players[owner].roomId = id;
@@ -61,15 +66,20 @@ joinRoom(player: PlayerId, roomId: string): boolean {
   }
   room.players.push(player);
   room.ready[player] = false;
+  room.playerColors![player] = 'blue'; // assign second player
   this.players[player].roomId = roomId;
   return true;
 }
 
   leaveRoom(player: PlayerId) {
     const roomId = this.players[player]?.roomId;
-    if (!roomId) return;
+    if (!roomId) {
+      return;
+    }
     const room = this.rooms[roomId];
-    if (!room) return;
+    if (!room) {
+      return;
+    }
     room.players = room.players.filter(p => p !== player);
     delete room.ready[player];
     if (Object.keys(room.ready).length === 0) {
@@ -80,13 +90,12 @@ joinRoom(player: PlayerId, roomId: string): boolean {
 
   setReady(player: PlayerId, ready: boolean) {
     const room = this.getRoomByPlayer(player);
-    if (!room) return;
+    if (!room) {
+      return;
+    }
     room.ready[player] = ready;
 
     if (room.players.length === 2 && room.players.every(p => room.ready[p])) {
-      // Auto-place pieces for both players and start game
-      this.autoPlace(room, room.players[0], 0); // rows 0-1
-      this.autoPlace(room, room.players[1], SIZE.rows - 2); // rows 4-5
       // First turn is creator
       room.turn = room.players[0];
     }
@@ -94,7 +103,9 @@ joinRoom(player: PlayerId, roomId: string): boolean {
 
   getRoomByPlayer(player: PlayerId): GameState | undefined {
     const roomId = this.players[player]?.roomId;
-    if (!roomId) return undefined;
+    if (!roomId) {
+      return undefined;
+    }
     return this.rooms[roomId];
     }
 
@@ -163,25 +174,40 @@ joinRoom(player: PlayerId, roomId: string): boolean {
       turn: room.turn,
       winner: room.winner ?? null,
       rps: room.rps ? { waiting: !room.rps.attackerChoice || !room.rps.defenderChoice } : null,
+      you: viewer,
+      playerColors: room.playerColors,
     };
   }
 
   move(player: PlayerId, from: {r:number,c:number}, to:{r:number,c:number}): { ok: boolean; reason?: string } {
     const room = this.getRoomByPlayer(player);
-    if (!room) return { ok: false, reason: 'no-room' };
-    if (room.winner) return { ok: false, reason: 'game-over' };
-    if (room.turn !== player) return { ok: false, reason: 'not-your-turn' };
-    if (!inBounds(from.r, from.c) || !inBounds(to.r, to.c)) return { ok: false, reason: 'oob' };
+    if (!room) {
+      return { ok: false, reason: 'no-room' };
+    }
+    if (room.winner) {
+      return { ok: false, reason: 'game-over' };
+    }
+    if (room.turn !== player) {
+      return { ok: false, reason: 'not-your-turn' };
+    }
+    if (!inBounds(from.r, from.c) || !inBounds(to.r, to.c)) {
+      return { ok: false, reason: 'oob' };
+    }
     const fromCell = room.board[from.r][from.c];
     const toCell = room.board[to.r][to.c];
-    if (!fromCell.pieceId) return { ok: false, reason: 'no-piece' };
+    if (!fromCell.pieceId) {
+      return { ok: false, reason: 'no-piece' };
+    }
     const moving = room.pieces[fromCell.pieceId];
-    if (moving.owner !== player) return { ok: false, reason: 'not-your-piece' };
+    if (moving.owner !== player) {
+      return { ok: false, reason: 'not-your-piece' };
+    }
     // Orthogonal one-step
     const dr = Math.abs(from.r - to.r);
     const dc = Math.abs(from.c - to.c);
-    if (!((dr === 1 && dc === 0) || (dr === 0 && dc === 1))) return { ok: false, reason: 'bad-move' };
-
+    if (!((dr === 1 && dc === 0) || (dr === 0 && dc === 1))) {
+      return { ok: false, reason: 'bad-move' };
+    }
     // If destination has hole -> entering destroys mover
     if (toCell.pieceId && room.pieces[toCell.pieceId].type === 'hole' && room.pieces[toCell.pieceId].owner !== player) {
       // OP's hole destroys our moving piece
@@ -208,7 +234,9 @@ joinRoom(player: PlayerId, roomId: string): boolean {
     // Capture / battle?
     if (toCell.pieceId) {
       const defender = room.pieces[toCell.pieceId];
-      if (defender.owner === player) return { ok: false, reason: 'occupied' };
+      if (defender.owner === player) {
+        return { ok: false, reason: 'occupied' };
+      }
 
       // If same type (rock/rock, paper/paper, scissors/scissors) => trigger RPS popup mini-game
       if (moving.type === defender.type && (moving.type === 'rock' || moving.type === 'paper' || moving.type === 'scissors')) {
@@ -219,6 +247,7 @@ joinRoom(player: PlayerId, roomId: string): boolean {
         // attacker becomes revealed to defender after a take attempt (as per rule)
         const opp = defender.owner;
         moving.revealedTo.add(opp);
+        defender.revealedTo.add(player);
         return { ok: true };
       }
 
@@ -228,11 +257,13 @@ joinRoom(player: PlayerId, roomId: string): boolean {
         // attacker wins
         const opp = defender.owner;
         moving.revealedTo.add(opp); // reveal after take
+        defender.revealedTo.add(player);
         delete room.pieces[defender.id];
         toCell.pieceId = moving.id;
         fromCell.pieceId = undefined;
       } else if (result < 0) {
         // defender wins
+        defender.revealedTo.add(player);
         delete room.pieces[moving.id];
         fromCell.pieceId = undefined;
       } else {
@@ -243,6 +274,7 @@ joinRoom(player: PlayerId, roomId: string): boolean {
         };
         const opp = defender.owner;
         moving.revealedTo.add(opp);
+        defender.revealedTo.add(player);
         return { ok: true };
       }
       this.nextTurn(room);
@@ -257,34 +289,50 @@ joinRoom(player: PlayerId, roomId: string): boolean {
   }
 
   private nextTurn(room: GameState) {
-    if (room.winner) return;
-    if (room.players.length < 2) return;
+    if (room.winner) {
+      return;
+    }
+    if (room.players.length < 2) {
+      return;
+    }
     room.turn = room.players.find(p => p !== room.turn) ?? room.turn;
   }
 
   private resolveDirect(a: PieceType, b: PieceType): number {
-    // only R/P/S expected here
-    const map: Record<PieceType, RpsChoice> = {
-      rock: 'rock',
-      paper: 'paper',
-      scissors: 'scissors',
-      flag: 'rock',
-      hole: 'rock'
-    };
-    return beats(map[a], map[b]);
+  if (a === 'person' || b === 'person') {
+    throw new Error('Invalid piece type: "person" should not be involved in resolveDirect');
   }
+
+  const map: Record<Exclude<PieceType, 'person'>, RpsChoice> = {
+    rock: 'rock',
+    paper: 'paper',
+    scissors: 'scissors',
+    flag: 'rock',
+    hole: 'rock'
+  };
+
+  return beats(map[a as Exclude<PieceType, 'person'>], map[b as Exclude<PieceType, 'person'>]);
+}
 
   submitRps(player: PlayerId, choice: RpsChoice) {
     const room = this.getRoomByPlayer(player);
-    if (!room || !room.rps) return;
+    if (!room || !room.rps) {
+      return;
+    }
     const { cellIdAttacker, cellIdDefender } = room.rps;
     const attacker = room.pieces[cellIdAttacker];
     const defender = room.pieces[cellIdDefender];
-    if (!attacker || !defender) { room.rps = undefined; return; }
+    if (!attacker || !defender) { 
+      room.rps = undefined; return; 
+    }
 
     const isAttacker = attacker.owner === player;
-    if (isAttacker) room.rps.attackerChoice = choice;
-    else if (defender.owner === player) room.rps.defenderChoice = choice;
+    if (isAttacker) {
+      room.rps.attackerChoice = choice;
+    }
+    else if (defender.owner === player) {
+      room.rps.defenderChoice = choice;
+    }
 
     if (room.rps.attackerChoice && room.rps.defenderChoice) {
       const res = beats(room.rps.attackerChoice, room.rps.defenderChoice);
@@ -295,11 +343,17 @@ joinRoom(player: PlayerId, roomId: string): boolean {
       for (let r = 0; r < room.size.rows; r++) {
         for (let c = 0; c < room.size.cols; c++) {
           const pid = room.board[r][c].pieceId;
-          if (pid === attacker.id) fromCell = { r, c };
-          if (pid === defender.id) toCell = { r, c };
+          if (pid === attacker.id) {
+            fromCell = { r, c };
+          }
+          if (pid === defender.id) {
+            toCell = { r, c };
+          }
         }
       }
-      if (!fromCell || !toCell) { room.rps = undefined; return; }
+      if (!fromCell || !toCell) { 
+        room.rps = undefined; return; 
+      }
 
       if (res > 0) {
         // attacker wins -> moves into defender cell
